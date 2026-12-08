@@ -526,6 +526,8 @@ def fetch_month(gmail, year, month, overrides):
             ov = overrides[tid]
             if ov.get("category"): r["category"] = ov["category"]
             if ov.get("user_note"): r["note"] = f"{r['note']} | {ov['user_note']}"
+            # amount_vnd: số chi thực sau khi trừ tiền người khác trả lại (vd chia tiền)
+            if ov.get("amount_vnd") is not None: r["amount_vnd"] = int(ov["amount_vnd"])
             if ov.get("exclude"):
                 r["exclude_from_spending"] = True
                 r["exclude_reason"] = ov.get("user_note", "user override")

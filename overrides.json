@@ -68,5 +68,14 @@
     "category": "Trả nợ / Cho mượn",
     "user_note": "Cho a Hưng mượn, đã trả lại",
     "exclude": true
+  },
+  "203V009263142793": {
+    "category": "Đất / BĐS",
+    "user_note": "Chi phí đất Long Hà CK Trần Hiếu (6tr+2tr=8tr), Nam trả lại 5.6tr -> ghi net 400k",
+    "amount_vnd": 400000
+  },
+  "203V009263347005": {
+    "category": "Đất / BĐS",
+    "user_note": "Chi phí đất Long Hà CK Trần Hiếu qua Zalo (phần 2tr của 8tr)"
   }
 }

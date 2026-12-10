@@ -4,3 +4,5 @@ credentials.json
 __pycache__/
 .venv/
 debug_*.py
+overrides.local.json
+momo.local.json

@@ -27,6 +27,7 @@ import argparse
 import base64
 import calendar
 import csv
+import html as html_lib
 import io
 import json
 import os
@@ -64,8 +65,14 @@ SCOPES = [
 ]
 DEFAULT_USD_VND = 26000
 TPBANK_CARDS = {"7606": "Visa Platinum", "8272": "JCB Cashback"}
-AMBIGUOUS_CATEGORY = "Khác / Chuyển khoản cá nhân"
-AMBIGUOUS_MIN_VND = 2_000_000
+UNKNOWN_CATEGORY = "Chưa rõ"
+AMBIGUOUS_CATEGORY = UNKNOWN_CATEGORY  # giữ tên cũ cho code/routine đang import
+AMBIGUOUS_MIN_VND = 500_000            # khoản "Chưa rõ" từ mức này trở lên → tra cứu + hỏi Hùng
+EXCLUDE_PREFIX = "Loại:"               # category bắt đầu bằng "Loại:" = không tính vào chi tiêu
+MOMO_TOPUP_CATEGORY = "Loại: Nạp ví MoMo"
+MOMO_SPEND_CATEGORY = "Chi qua MoMo (ăn uống, chợ…)"
+MOMO_ESTIMATE_CATEGORY = "Chi qua MoMo (ước theo số nạp)"
+RENT_CATEGORY = "Nhà (thuê + phí Vinhomes + điện)"
 
 
 # ---------------- Auth ----------------
@@ -396,33 +403,48 @@ def parse_tpbank_tktt_pdf(pdf_bytes):
 
 # ---------------- Categorization ----------------
 RULES = [
-    ("Coffee",              [r"viva ?star", r"bits ?coffee", r"dan vinh", r"highland", r"coffee"]),
-    ("AI / Tools (work)",   [r"anthropic", r"claude\.ai", r"perplexity", r"kanbanflow", r"google one", r"openai", r"github\.com/sponsors"]),
-    ("Project cá nhân (Cloud/Hosting)", [r"cloudzone", r"tryopenclaw", r"openclaw", r"digitalocean", r"vultr", r"aws", r"hetzner"]),
-    ("Subscription",        [r"youtube", r"spotify", r"netflix"]),
-    ("Internet/FPT",        [r"fpt"]),
-    ("Phí nhà / chung cư",  [r"vinhomes", r"phí dịch vụ", r"nguyen duc dung"]),
-    ("Vé giải trí / Du lịch", [r"airbnb", r"nam cat tien", r"ba den", r"leo nui", r"vincom retail", r"vé máy bay", r"vietjet", r"vietnamair", r"agoda", r"booking\.com"]),
-    ("Đồ gia dụng / Điện tử", [r"imac", r"macbook", r"may loc khong khi", r"the gioi di dong", r"fpt shop", r"phong vu"]),
-    ("Y tế / Kính mắt",     [r"pharmacity", r"mat hai yen", r"benh vien", r"phong kham", r"long chau", r"megane", r"matkinh", r"optic"]),
-    ("Siêu thị / Tạp hoá",  [r"king food", r"kfm_", r"kfmkp", r"co-opxtra", r"co-op xtra", r"saigon co-op", r"ministop", r"fairprice", r"co\.op", r"winmart", r"bach hoa"]),
-    ("Quần áo / Thể thao",  [r"uniqlo", r"decathlon", r"hdl", r"zara", r"h&m"]),
-    ("Di chuyển (Grab/Xanh)", [r"grab", r"xanhsm", r"xanh sm", r"green sm", r".op\*"]),
-    ("Mua sắm online",      [r"shopee", r"etsy", r"lazada", r"tiki"]),
-    ("Ăn uống ngoài",       [r"quan an", r"hu tieu", r"^pho", r" pho ", r"co loc da lat", r"cot dien", r"han yen", r"nha hang", r"restaurant"]),
-    ("Xăng / Cao tốc",      [r"plx", r"petrol", r"vetc"]),
-    ("Chuyển khoản (Zalo)", [r"zalo"]),
-    ("Chuyển QR / Thanh toán", [r"chuyen tien qr", r"thanh toan qr", r"chuyen tien nhanh qua qr", r"vqrloamb", r"kovqr"]),
+    # Thứ tự quan trọng: rule đầu tiên khớp sẽ thắng.
+    ("Loại: Trả thẻ tín dụng", [r"tt qua tpbank ebanking"]),
+    ("Loại: Gửi tiết kiệm",    [r"tiet kiem"]),
+    ("Di chuyển (Grab/Xanh SM)", [r"grab", r"xanh ?sm", r"green ?sm", r"\bbe group", r"gojek"]),
+    ("Mua sắm online",         [r"shopee", r"speepay", r"lazada", r"tiki", r"etsy", r"tiktok ?shop", r"amazon"]),
+    ("Đi chợ / Siêu thị",      [r"co-?op ?xtra", r"co\.?op", r"saigon co-op", r"kfm_", r"kfmkp", r"king food", r"ministop",
+                                r"kmarket", r"bach ?hoa", r"bachhoaxanh", r"winmart", r"langfarm", r"eb my tho", r"emart",
+                                r"lotte mart", r"aeon", r"fairprice", r"go! ", r"mm mega"]),
+    (RENT_CATEGORY,            [r"vinhomes", r"\bevn\b", r"phi dich vu", r"phí dịch vụ", r"tien dien", r"tien nuoc"]),
+    ("Ăn uống ngoài",          [r"coffee", r"highland", r"viva ?star", r"bits ?coffee", r"dan vinh", r"quan an", r"hu tieu",
+                                r"^pho", r" pho ", r"nha hang", r"restaurant", r"som tum", r"papaxot", r"cot dien", r"han yen",
+                                r"co loc da lat", r"kfc", r"lotteria", r"jollibee", r"pizza", r"phuc long", r"katinat", r"starbucks"]),
+    ("Công việc: AI / Tools",  [r"anthropic", r"claude\.ai", r"openai", r"chatgpt", r"perplexity", r"kanbanflow",
+                                r"google ?\*?one", r"github", r"cloudzone", r"openclaw", r"digitalocean", r"vultr", r"hetzner",
+                                r"\baws\b"]),
+    ("Giải trí: Subscription", [r"netflix", r"spotify", r"youtube", r"headspace", r"google payment", r"apple\.com/bill"]),
+    ("Sách / Học tập",         [r"readwise", r"medium", r"fahasa", r"alphabooks", r"udemy", r"coursera"]),
+    ("Sức khoẻ & Thể thao",    [r"yoga", r"decathlon", r"mat hai yen", r"pharmacity", r"long chau", r"gym", r"megane",
+                                r"matkinh", r"optic"]),
+    ("Y tế / Viện phí",        [r"benh vien", r"phong kham", r"vien phi", r"hospital", r"clinic"]),
+    ("Xe ô tô",                [r"bcons", r"vetc", r"\bplx\b", r"petrolimex", r"petrol", r"bao hiem xe", r"rua xe", r"gui xe"]),
+    ("Đi chơi / Du lịch",      [r"vietjet", r"vietnam ?air", r"bamboo", r"agoda", r"booking\.com", r"airbnb", r"traveloka",
+                                r"vexere", r"klook", r"dat phong", r"coc phong", r"coc xe", r"vé máy bay", r"vincom retail"]),
+    ("Phí ngân hàng",          [r"ecounter", r"phi thuong nien", r"annual fee"]),
+    ("Đất / BĐS",              [r"thue dat"]),
 ]
 
 
-def categorize(text):
-    t = (text or "").lower()
+def categorize(text, amount_vnd=0, source=""):
+    t = (text or "").lower().strip()
+    # Tiền thuê nhà: CK qua Zalo, 12–18tr
+    if source == "TPBANK_TKTT" and "zalo" in t and 12_000_000 <= (amount_vnd or 0) <= 18_000_000:
+        return RENT_CATEGORY
+    # Nạp ví MoMo: CK "…CHUYEN TIEN" (không phải "CHUYEN TIEN QR") đúng 5tr sang TK Techcombank.
+    # Số tiền khác → để "Chưa rõ" cho bước tra cứu.
+    if source == "TPBANK_TKTT" and re.search(r"(?<!qr )chuyen tien\s*$", t) and amount_vnd == 5_000_000:
+        return MOMO_TOPUP_CATEGORY
     for cat, patterns in RULES:
         for p in patterns:
             if re.search(p, t):
                 return cat
-    return "Khác / Chuyển khoản cá nhân"
+    return UNKNOWN_CATEGORY
 
 
 # ---------------- Pipeline ----------------
@@ -434,22 +456,25 @@ def normalize_row(rec, usd_vnd=DEFAULT_USD_VND):
         amt = rec.get("amount", 0)
         vnd = int(round(amt * usd_vnd)) if cur == "USD" else int(amt)
     merch = rec.get("merchant_raw") or rec.get("recipient") or ""
+    category = categorize(merch, vnd, rec["source"])
+    excl = rec.get("exclude_from_spending", False) or category.startswith(EXCLUDE_PREFIX)
     return {
         "date": rec["date"], "time": rec.get("time", ""),
         "source": rec["source"],
-        "category": categorize(merch),
+        "category": category,
         "amount_vnd": vnd,
         "amount_orig": rec.get("amount", rec.get("amount_vnd")),
         "currency": rec.get("currency", "VND"),
         "merchant": merch,
         "note": rec.get("content", "") or rec.get("txn_id", ""),
-        "exclude_from_spending": rec.get("exclude_from_spending", False),
-        "exclude_reason": rec.get("exclude_reason", ""),
+        "exclude_from_spending": excl,
+        "exclude_reason": rec.get("exclude_reason", "") or (category[len(EXCLUDE_PREFIX):].strip() if excl else ""),
+        "purpose": "",
         "raw": rec,
     }
 
 
-def fetch_month(gmail, year, month, overrides):
+def fetch_month(gmail, year, month, overrides, momo_spend=None):
     """Fetch all transactions in given month."""
     start, end = month_range(year, month)
     print(f"== Fetching {year}-{month:02d} ({start} → {end}) ==")
@@ -522,18 +547,147 @@ def fetch_month(gmail, year, month, overrides):
     rows = [normalize_row(r) for r in sources]
     for r in rows:
         tid = r["raw"].get("txn_id")
-        if tid and tid in overrides:
-            ov = overrides[tid]
-            if ov.get("category"): r["category"] = ov["category"]
-            if ov.get("user_note"): r["note"] = f"{r['note']} | {ov['user_note']}"
+        key2 = f"{r['date']}|{r['amount_vnd']}"  # GD thẻ không có txn_id → khoá theo ngày|số tiền
+        ov = overrides.get(tid) if tid and tid in overrides else overrides.get(key2)
+        if ov:
+            if ov.get("date"): r["date"] = ov["date"]  # sửa ngày parse sai (vd VCB không có giờ → mùng 1)
+            if ov.get("category"):
+                r["category"] = ov["category"]
+                if ov["category"].startswith(EXCLUDE_PREFIX):
+                    r["exclude_from_spending"] = True
+                    r["exclude_reason"] = ov.get("user_note") or ov["category"][len(EXCLUDE_PREFIX):].strip()
+            if ov.get("user_note"):
+                r["note"] = f"{r['note']} | {ov['user_note']}"
+                r["purpose"] = ov["user_note"]
             # amount_vnd: số chi thực sau khi trừ tiền người khác trả lại (vd chia tiền)
             if ov.get("amount_vnd") is not None: r["amount_vnd"] = int(ov["amount_vnd"])
             if ov.get("exclude"):
                 r["exclude_from_spending"] = True
                 r["exclude_reason"] = ov.get("user_note", "user override")
 
+    enrich_shopee(gmail, rows, start, end)
+    apply_momo(rows, year, month, momo_spend)
+    enrich_email_hints(gmail, rows)
+
     rows.sort(key=lambda r: (r["date"], r["time"]))
     return rows
+
+
+# ---------------- Enrichment ----------------
+def _html_to_text(h):
+    return html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " | ", h or "")))
+
+
+def fetch_shopee_orders(gmail, start, end):
+    """Mail Shopee "Xác nhận thanh toán thành công" → [{date, amount, shop, desc}]."""
+    q = (f'from:info@mail.shopee.vn subject:"thanh toán thành công" '
+         f'{gmail_range_q(start - timedelta(days=3), end + timedelta(days=3))}')
+    orders = []
+    for mid in gmail_search(gmail, q):
+        msg = gmail_get(gmail, mid)
+        raw_html = ""
+        for part in walk_parts(msg.get("payload", {})):
+            if part.get("mimeType") == "text/html" and part.get("body", {}).get("data"):
+                raw_html = b64url_decode(part["body"]["data"]).decode("utf-8", errors="replace"); break
+        t = _html_to_text(raw_html)
+        paid = re.search(r"Ngày thanh toán: [ |]*(\d+) Th ?(\d+) (\d{4})", t)
+        amt = re.search(r"Số tiền thanh toán: [ |]*₫([\d,.]+)", t)
+        if not (paid and amt):
+            continue
+        shop = re.search(r"Người bán: [ |]*([^|]+)", t)
+        items = re.findall(r"\|\s*\d+\.\s+([^|]+?)\s*\|[ |]*(?:Mẫu mã: [ |]*([^|]+?)\s*\|[ |]*)?"
+                           r"Số lượng: [ |]*(\d+)[ |]*Giá: [ |]*₫([\d,.]+)", t)
+        desc = "; ".join(
+            f"{n.strip()[:70]}{' (' + v.strip()[:30] + ')' if v else ''}{' x' + q_ if q_ != '1' else ''}"
+            for n, v, q_, _ in items)
+        d, m_, y_ = paid.groups()
+        orders.append({"date": date(int(y_), int(m_), int(d)),
+                       "amount": int(re.sub(r"[,.]", "", amt.group(1))),
+                       "shop": shop.group(1).strip() if shop else "", "desc": desc})
+    return orders
+
+
+def enrich_shopee(gmail, rows, start, end):
+    """Ghi tên món Shopee vào purpose bằng cách khớp số tiền + ngày (±2) với mail Shopee."""
+    shopee_rows = [r for r in rows if re.search(r"shopee|speepay", r["merchant"] or "", re.I) and not r["purpose"]]
+    if not shopee_rows:
+        return
+    try:
+        orders = fetch_shopee_orders(gmail, start, end)
+    except Exception as e:  # enrichment không được làm hỏng cả pipeline
+        print(f"  Shopee enrich lỗi: {e}"); return
+    used = set()
+    for r in shopee_rows:
+        rd = date.fromisoformat(r["date"])
+        for i, o in enumerate(orders):
+            if i not in used and o["amount"] == r["amount_vnd"] and abs((o["date"] - rd).days) <= 2:
+                used.add(i)
+                r["purpose"] = f"Shopee {o['shop']}: {o['desc']}"
+                break
+    print(f"  Shopee: {len(orders)} mail đơn, khớp {len(used)}/{len(shopee_rows)} GD")
+
+
+def load_momo_spend(year, month, cli_value=None):
+    """Chi tiêu MoMo thực tế (lấy từ app MoMo): CLI > momo.local.json {"YYYY-MM": amount}."""
+    if cli_value:
+        return int(cli_value)
+    f = HERE / "momo.local.json"
+    if f.exists():
+        v = json.loads(f.read_text(encoding="utf-8")).get(f"{year}-{month:02d}")
+        if v:
+            return int(v["amount"] if isinstance(v, dict) else v)
+    return None
+
+
+def apply_momo(rows, year, month, momo_spend):
+    """Có số MoMo thực tế → loại các khoản nạp ví, thêm 1 dòng MOMO = chi thực tế.
+    Chưa có → tạm tính số nạp ví là chi tiêu (ước lượng)."""
+    topups = [r for r in rows if r["category"] == MOMO_TOPUP_CATEGORY]
+    if momo_spend:
+        for r in topups:
+            r["exclude_from_spending"] = True
+            r["exclude_reason"] = "Nạp ví MoMo – chi thực tế lấy theo app MoMo (dòng MOMO)"
+            r["purpose"] = r["purpose"] or "Nạp ví MoMo (qua TK Techcombank)"
+        last = calendar.monthrange(year, month)[1]
+        rows.append({"date": f"{year}-{month:02d}-{last:02d}", "time": "", "source": "MOMO",
+                     "category": MOMO_SPEND_CATEGORY, "amount_vnd": int(momo_spend), "amount_orig": int(momo_spend),
+                     "currency": "VND", "merchant": "MoMo – chi tiêu thực tế theo app", "note": "",
+                     "exclude_from_spending": False, "exclude_reason": "",
+                     "purpose": "Tổng chi tháng trong app MoMo (Hùng gửi)", "raw": {}})
+    else:
+        for r in topups:
+            r["category"] = MOMO_ESTIMATE_CATEGORY
+            r["exclude_from_spending"] = False
+            r["exclude_reason"] = ""
+            r["purpose"] = r["purpose"] or "Nạp ví MoMo – chưa có số chi thực tế, tạm tính bằng số nạp"
+
+
+BANK_SENDERS = ["tpb.com.vn", "vietcombank.com.vn", "mail.shopee.vn", "binance.com"]
+
+
+def enrich_email_hints(gmail, rows):
+    """Khoản "Chưa rõ" ≥ AMBIGUOUS_MIN_VND: tìm mail khác (không phải bank) có đúng số tiền quanh ngày GD."""
+    targets = [r for r in rows if r["category"] == UNKNOWN_CATEGORY and not r["exclude_from_spending"]
+               and r["amount_vnd"] >= AMBIGUOUS_MIN_VND and not r["purpose"]]
+    for r in targets:
+        a = r["amount_vnd"]
+        rd = date.fromisoformat(r["date"])
+        variants = {f"{a:,}", f"{a:,}".replace(",", "."), str(a)}
+        q = ("(" + " OR ".join(f'"{v}"' for v in sorted(variants)) + ") "
+             + gmail_range_q(rd - timedelta(days=3), rd + timedelta(days=6))
+             + "".join(f" -from:{d}" for d in BANK_SENDERS))
+        try:
+            ids = gmail_search(gmail, q, max_results=3)
+        except Exception as e:
+            print(f"  email hint lỗi {a:,}: {e}"); continue
+        hints = []
+        for mid in ids[:2]:
+            msg = gmail_get(gmail, mid)
+            hd = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+            frm = re.sub(r"\s*<.*>", "", hd.get("from", "")).strip('" ')
+            hints.append(f"{frm} – {hd.get('subject', '')[:80]}")
+        if hints:
+            r["purpose"] = "Gợi ý từ email (chưa chắc): " + " | ".join(hints)
 
 
 # ---------------- Sheet upload ----------------
@@ -550,13 +704,13 @@ def upload_month_tab(sheets, sheet_id, rows, year, month):
         existing = {s["properties"]["title"]: s["properties"]["sheetId"] for s in meta["sheets"]}
 
     # Build values
-    vals = [["Date","Time","Source","Category","Amount VND","Amount Orig","Currency","Merchant","Note","Excluded?","Reason"]]
+    vals = [["Date","Time","Source","Category","Amount VND","Amount Orig","Currency","Merchant","Note","Excluded?","Reason","Mục đích"]]
     for r in rows:
         vals.append([r["date"], r["time"], r["source"], r["category"],
                      r["amount_vnd"], r.get("amount_orig",""), r.get("currency","VND"),
                      r["merchant"], r["note"],
                      "EXCL" if r["exclude_from_spending"] else "",
-                     r.get("exclude_reason","")])
+                     r.get("exclude_reason",""), r.get("purpose","")])
 
     sheets.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"{tab_name}!A:Z").execute()
     sheets.spreadsheets().values().update(
@@ -620,6 +774,13 @@ def read_prev_summary_categories(sheets, sheet_id, year, month):
                 pass
         if cell0.startswith("BY CATEGORY"):
             in_cat = True
+            continue
+        # Detail rows under each category are indented ("   YYYY-MM-DD") — skip them.
+        raw0 = str(row[0]) if row else ""
+        if in_cat and (raw0.startswith(" ") or re.match(r"\d{4}-\d{2}-\d{2}$", cell0)):
+            continue
+        if in_cat and cell0.startswith("📊"):
+            in_cat = False
             continue
         if in_cat and len(row) >= 3 and cell0 and cell0 != "Category":
             try:
@@ -701,7 +862,7 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     vals.append(["", "", "", "", "", ""])
     # BY CATEGORY (with detail groups)
     by_cat_header_row = len(vals)
-    vals.append(["BY CATEGORY (click ▶ bên trái để xem top 10 GD)", "Số GD", "Total VND", "%", "vs T-1", "%Δ"])
+    vals.append(["BY CATEGORY (click ▶ bên trái để xem tất cả GD)", "Số GD", "Total VND", "%", "vs T-1", "%Δ"])
     cat_group_ranges = []  # list of (start_row, end_row) 0-indexed for grouping
     for c, n, t in cat_rows:
         prev_t = prev_cats.get(c)
@@ -711,12 +872,18 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
         pct = t / total if total else 0
         cat_row_idx = len(vals)
         vals.append([c, n, t, pct, d_str, pd_str])
-        # Top 10 GD trong category này
-        top10 = sorted(cat[c]["rows"], key=lambda r: -r["amount_vnd"])[:10]
+        # Tất cả GD trong category này, lớn → nhỏ
+        detail = sorted(cat[c]["rows"], key=lambda r: -r["amount_vnd"])
         group_start = len(vals)
-        for r in top10:
-            merchant = (r["merchant"] or "")[:60]
-            vals.append(["   " + r["date"], r["time"], r["amount_vnd"], merchant, r["source"], ""])
+        for r in detail:
+            merchant = (r["merchant"] or "")[:40]
+            if r.get("purpose"):
+                merchant = f"{merchant} · {r['purpose']}"[:160]
+            tm = r["time"]
+            if isinstance(tm, (int, float)) or re.fullmatch(r"0?\.\d+", str(tm or "")):
+                mins = round(float(tm) * 1440)  # serial time fraction → HH:MM
+                tm = f"{mins // 60:02d}:{mins % 60:02d}"
+            vals.append(["   " + r["date"], tm, r["amount_vnd"], merchant, r["source"], ""])
         group_end = len(vals)  # exclusive
         if group_end > group_start:
             cat_group_ranges.append((group_start, group_end))
@@ -775,6 +942,14 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
                 break
     except Exception as e:
         print(f"  (group cleanup skipped: {e})")
+    # Rows collapsed by the old groups stay hidden after the groups are deleted — unhide all.
+    try:
+        sheets.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": [{
+            "updateDimensionProperties": {
+                "range": {"sheetId": gid, "dimension": "ROWS"},
+                "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}}]}).execute()
+    except Exception as e:
+        print(f"  (unhide skipped: {e})")
 
     sheets.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"{tab}!A:Z").execute()
     sheets.spreadsheets().values().update(
@@ -869,10 +1044,10 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     cat_first = by_cat_header_row + 1
     cat_last = cat_first
     if cat_rows:
-        # rough: last cat row + 10 detail rows
+        # last cat row + all detail rows
         # Calculate: by_cat_header_row + 1 + sum(cat + detail) for all cats
         n_cats = len(cat_rows)
-        n_details = sum(min(10, len(cat[c]["rows"])) for c, _, _ in cat_rows)
+        n_details = sum(len(cat[c]["rows"]) for c, _, _ in cat_rows)
         cat_last = cat_first + n_cats + n_details
         requests.append({"repeatCell": {
             "range": {"sheetId": gid, "startRowIndex": cat_first, "endRowIndex": cat_last, "startColumnIndex": 3, "endColumnIndex": 4},
@@ -913,13 +1088,16 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     return tab, total, cat_rows, src
 
 
-def write_pending_tab(sheets, sheet_id, year, month, ambiguous_rows, tg_msg_id=None):
+def write_pending_tab(sheets, sheet_id, year, month, ambiguous_rows, tg_msg_id=None, need_momo=False):
     """Write tab `Pending YYYY-MM` with ambiguous transactions."""
     tab = f"Pending {year}-{month:02d}"
-    vals = [["#", "Date", "Source", "Amount VND", "Merchant", "Note", "txn_id", "Current Category", "Status"]]
+    vals = [["#", "Date", "Source", "Amount VND", "Merchant", "Note", "txn_id", "Current Category", "Status", "Gợi ý"]]
     for i, r in enumerate(ambiguous_rows, 1):
         vals.append([i, r["date"], r["source"], r["amount_vnd"], r["merchant"], r["note"],
-                     r["raw"].get("txn_id", ""), r["category"], "PENDING"])
+                     r["raw"].get("txn_id", ""), r["category"], "PENDING", r.get("purpose", "")])
+    if need_momo:
+        vals.append([])
+        vals.append(["momo_needed", f"{year}-{month:02d}", "Chưa có số chi tiêu MoMo thực tế → hỏi Hùng"])
     if tg_msg_id:
         vals.append([])
         vals.append(["telegram_msg_id", tg_msg_id])
@@ -942,7 +1120,7 @@ def write_pending_tab(sheets, sheet_id, year, month, ambiguous_rows, tg_msg_id=N
 
 
 def detect_ambiguous(rows):
-    """Return rows with category==Khác AND amount >= AMBIGUOUS_MIN_VND, not excluded."""
+    """Return rows "Chưa rõ" AND amount >= AMBIGUOUS_MIN_VND, not excluded."""
     return sorted(
         [r for r in rows
          if r["category"] == AMBIGUOUS_CATEGORY
@@ -1069,6 +1247,7 @@ def main():
     ap.add_argument("--no-email", action="store_true", help="Skip sending email")
     ap.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
     ap.add_argument("--overrides", help="Path to overrides JSON file")
+    ap.add_argument("--momo", type=int, help="Chi tiêu MoMo thực tế của tháng (VND, theo app MoMo)")
     args = ap.parse_args()
 
     # Determine month
@@ -1089,14 +1268,18 @@ def main():
     # Layer 1: default file in repo
     if (HERE / "overrides.json").exists():
         overrides.update(json.loads((HERE / "overrides.json").read_text(encoding="utf-8")))
-    # Layer 2: runtime additions (CLI > env)
+    # Layer 2: file local (gitignored) — kết quả tra cứu + reply của Hùng, giữ giữa các lần chạy
+    if (HERE / "overrides.local.json").exists():
+        overrides.update(json.loads((HERE / "overrides.local.json").read_text(encoding="utf-8")))
+    # Layer 3: runtime additions (CLI > env)
     if args.overrides:
         overrides.update(json.loads(Path(args.overrides).read_text(encoding="utf-8")))
     elif os.environ.get("OVERRIDES_JSON"):
         overrides.update(json.loads(os.environ["OVERRIDES_JSON"]))
 
     # Fetch + upload current month
-    rows = fetch_month(gmail, y, m, overrides)
+    momo_spend = load_momo_spend(y, m, args.momo)
+    rows = fetch_month(gmail, y, m, overrides, momo_spend)
     upload_month_tab(sheets, sheet_id, rows, y, m)
     _, total, cat_rows, src = write_summary_tab(sheets, sheet_id, y, m, rows)
 
@@ -1113,7 +1296,7 @@ def main():
             if (y, qm) == (y, m):
                 all_q[(y, qm)] = rows  # reuse
             else:
-                all_q[(y, qm)] = fetch_month(gmail, y, qm, overrides)
+                all_q[(y, qm)] = fetch_month(gmail, y, qm, overrides, load_momo_spend(y, qm))
                 upload_month_tab(sheets, sheet_id, all_q[(y, qm)], y, qm)
                 write_summary_tab(sheets, sheet_id, y, qm, all_q[(y, qm)])
         quarter_info = write_quarter_tab(sheets, sheet_id, y, q, all_q)
@@ -1126,23 +1309,28 @@ def main():
             print(f"  {r['date']} | {r['amount_vnd']:>12,} | {r['merchant'][:60]} | src={r['source']}")
     sheet_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
 
-    # Preliminary mode + has ambiguous → Telegram + Pending tab
+    # Preliminary: ghi Pending tab (cho bước tra cứu + finalize đọc), hỏi Hùng qua Telegram
     tg_msg_id = None
-    if args.mode == "preliminary" and ambiguous and not args.no_telegram:
-        lines = [f"💸 <b>Chi tiêu {m:02d}/{y}: {total:,} VND</b>",
-                 f"📊 <a href='{sheet_url}'>Sheet</a>",
-                 "",
-                 f"⏳ <b>{len(ambiguous)} giao dịch cần clarify</b> (Khác + ≥2M):",
-                 ""]
-        for i, r in enumerate(ambiguous, 1):
-            mer = r["merchant"][:50]
-            lines.append(f"<b>{i}.</b> {r['date']} — <b>{r['amount_vnd']:,}</b> VND")
-            lines.append(f"   <code>{mer}</code>")
-        lines.append("")
-        lines.append("👉 <i>Reply tin nhắn này, tao tự hiểu (vd: '1 tiền nhà, 2 cho mẹ đi SG'). Sau khi rep, mai/2 hôm sau tao auto update email FINAL.</i>")
-        tg_msg_id = telegram_send("\n".join(lines))
-        print(f"Telegram sent (msg_id={tg_msg_id})")
-        write_pending_tab(sheets, sheet_id, y, m, ambiguous, tg_msg_id)
+    need_momo = momo_spend is None
+    if args.mode == "preliminary" and (ambiguous or need_momo):
+        if not args.no_telegram:
+            lines = [f"💸 <b>Chi tiêu {m:02d}/{y}: {total:,} VND</b>",
+                     f"📊 <a href='{sheet_url}'>Sheet</a>", ""]
+            if ambiguous:
+                lines += [f"⏳ <b>{len(ambiguous)} khoản chưa rõ</b> (≥{AMBIGUOUS_MIN_VND:,}):", ""]
+                for i, r in enumerate(ambiguous, 1):
+                    lines.append(f"<b>{i}.</b> {r['date']} — <b>{r['amount_vnd']:,}</b> VND")
+                    lines.append(f"   <code>{(r['merchant'] or '')[:50]}</code>")
+                    if r.get("purpose"):
+                        lines.append(f"   💡 {html_lib.escape(r['purpose'][:120])}")
+                lines.append("")
+            if need_momo:
+                lines.append(f"📱 <b>Gửi số chi tiêu MoMo tháng {m:02d}</b> (app MoMo → Quản lý chi tiêu), vd: <code>momo 3.923.300</code>")
+                lines.append("")
+            lines.append("👉 <i>Reply tin này, tao tự hiểu (vd: '1 tiền nhà, 2 cho mẹ đi SG, momo 4tr2'). Sau khi rep, mai/2 hôm sau tao auto update email FINAL.</i>")
+            tg_msg_id = telegram_send("\n".join(lines))
+            print(f"Telegram sent (msg_id={tg_msg_id})")
+        write_pending_tab(sheets, sheet_id, y, m, ambiguous, tg_msg_id, need_momo=need_momo)
     elif args.mode == "final":
         # Clear pending tab status
         try:
@@ -1158,7 +1346,7 @@ def main():
 
     # Email
     if not args.no_email:
-        mode_tag = "PRELIM" if args.mode == "preliminary" and ambiguous else "FINAL"
+        mode_tag = "PRELIM" if args.mode == "preliminary" and (ambiguous or need_momo) else "FINAL"
         subject = f"💸 [{mode_tag}] Chi tiêu {m:02d}/{y}: {total:,} VND"
         if quarter_info:
             subject += f" + Q{(m-1)//3+1}"

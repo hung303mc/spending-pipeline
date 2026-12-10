@@ -782,6 +782,14 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
                 break
     except Exception as e:
         print(f"  (group cleanup skipped: {e})")
+    # Rows collapsed by the old groups stay hidden after the groups are deleted — unhide all.
+    try:
+        sheets.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": [{
+            "updateDimensionProperties": {
+                "range": {"sheetId": gid, "dimension": "ROWS"},
+                "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}}]}).execute()
+    except Exception as e:
+        print(f"  (unhide skipped: {e})")
 
     sheets.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"{tab}!A:Z").execute()
     sheets.spreadsheets().values().update(

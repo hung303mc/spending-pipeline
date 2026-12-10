@@ -470,6 +470,7 @@ def normalize_row(rec, usd_vnd=DEFAULT_USD_VND):
         "exclude_from_spending": excl,
         "exclude_reason": rec.get("exclude_reason", "") or (category[len(EXCLUDE_PREFIX):].strip() if excl else ""),
         "purpose": "",
+        "auto_category": category,
         "raw": rec,
     }
 
@@ -675,7 +676,7 @@ def enrich_email_hints(gmail, rows):
         variants = {f"{a:,}", f"{a:,}".replace(",", "."), str(a)}
         q = ("(" + " OR ".join(f'"{v}"' for v in sorted(variants)) + ") "
              + gmail_range_q(rd - timedelta(days=3), rd + timedelta(days=6))
-             + "".join(f" -from:{d}" for d in BANK_SENDERS))
+             + "".join(f" -from:{d}" for d in BANK_SENDERS) + " -category:promotions -category:social")
         try:
             ids = gmail_search(gmail, q, max_results=3)
         except Exception as e:
@@ -1088,6 +1089,107 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     return tab, total, cat_rows, src
 
 
+# ---------------- Tab "Chưa rõ YYYY-MM" (Hùng tự điền) ----------------
+CATEGORY_CHOICES = [
+    RENT_CATEGORY, "Đi chợ / Siêu thị", "Ăn uống ngoài", MOMO_SPEND_CATEGORY, "Mua sắm online",
+    "Di chuyển (Grab/Xanh SM)", "Xe ô tô", "Đi chơi / Du lịch", "Sức khoẻ & Thể thao", "Y tế / Viện phí",
+    "Sách / Học tập", "Giải trí: Subscription", "Công việc: AI / Tools", "Đất / BĐS", "Gia đình / Người thân",
+    "Quà tặng / Hiếu hỉ", "Phí ngân hàng", "Khác",
+    "Loại: Cho mượn", "Loại: Trả nợ", "Loại: Chi cho công ty (Encycom)", "Loại: Chi riêng cho em",
+    "Loại: Chuyển nội bộ", MOMO_TOPUP_CATEGORY,
+]
+SOURCE_LABELS = {
+    "TPBANK_TKTT": "TPBank – TK thanh toán (chuyển khoản)",
+    "TPBANK_VISA": "TPBank – thẻ Visa 7606",
+    "TPBANK_JCB": "TPBank – thẻ JCB 8272",
+    "VCB_TRANSFER": "Vietcombank – chuyển khoản",
+    "VCB_CARD": "Vietcombank – thẻ",
+    "BINANCE_CARD": "Binance Card 2484",
+    "MOMO": "MoMo",
+}
+UNKNOWN_HEADER = ["Ngày", "Giờ", "Từ đâu (bank / thẻ)", "Số tiền", "Nội dung CK / tên merchant", "Mã GD",
+                  "Gợi ý (tự tìm từ email)", "✍️ Khoản chi gì (mày điền)", "✍️ Phân loại (chọn)", "key"]
+
+
+def row_key(r):
+    tid = (r["raw"] or {}).get("txn_id")
+    return tid or f"{r['date']}|{r['amount_vnd']}"
+
+
+def read_unknown_tab(sheets, sheet_id, year, month):
+    """Đọc những gì Hùng đã điền ở tab Chưa rõ → overrides {key: {category, user_note}}."""
+    tab = f"Chưa rõ {year}-{month:02d}"
+    try:
+        vals = sheets.spreadsheets().values().get(
+            spreadsheetId=sheet_id, range=f"'{tab}'!A1:J500").execute().get("values", [])
+    except HttpError:
+        return {}
+    out = {}
+    for r in vals[1:]:
+        r = r + [""] * (10 - len(r))
+        note, cat, key = r[7].strip(), r[8].strip(), r[9].strip()
+        if key and (note or cat):
+            out[key] = {"category": cat or "Khác", **({"user_note": note} if note else {}), "_from_tab": True}
+    return out
+
+
+def write_unknown_tab(sheets, sheet_id, year, month, rows, filled):
+    """Liệt kê các khoản còn "Chưa rõ" + các khoản Hùng đã điền (giữ nguyên chỗ đã điền)."""
+    tab = f"Chưa rõ {year}-{month:02d}"
+    items = [r for r in rows if (r["category"] == UNKNOWN_CATEGORY and not r["exclude_from_spending"]) or row_key(r) in filled]
+    items.sort(key=lambda r: (r["date"], r["time"]))
+    vals = [UNKNOWN_HEADER]
+    for r in items:
+        k = row_key(r)
+        f = filled.get(k, {})
+        hint = r["purpose"] if not f else ""
+        vals.append([r["date"], r["time"], SOURCE_LABELS.get(r["source"], r["source"]), r["amount_vnd"],
+                     r["merchant"], (r["raw"] or {}).get("txn_id", ""), hint,
+                     f.get("user_note", ""), f.get("category", "") if f else "", k])
+    meta = sheets.spreadsheets().get(spreadsheetId=sheet_id).execute()
+    existing = {x["properties"]["title"]: x["properties"]["sheetId"] for x in meta["sheets"]}
+    if tab not in existing:
+        res = sheets.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={
+            "requests": [{"addSheet": {"properties": {"title": tab}}}]}).execute()
+        gid = res["replies"][0]["addSheet"]["properties"]["sheetId"]
+    else:
+        gid = existing[tab]
+    sheets.spreadsheets().values().clear(spreadsheetId=sheet_id, range=f"'{tab}'!A:Z").execute()
+    sheets.spreadsheets().values().update(spreadsheetId=sheet_id, range=f"'{tab}'!A1",
+                                          valueInputOption="RAW", body={"values": vals}).execute()
+    n = len(vals)
+    sheets.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": [
+        {"updateSheetProperties": {"properties": {"sheetId": gid, "gridProperties": {"frozenRowCount": 1}},
+                                   "fields": "gridProperties.frozenRowCount"}},
+        {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 0, "endRowIndex": 1},
+                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True},
+                                                       "backgroundColor": {"red": 0.85, "green": 0.9, "blue": 1.0}}},
+                        "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
+        {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 0, "endRowIndex": max(n, 2),
+                                  "startColumnIndex": 7, "endColumnIndex": 9},
+                        "cell": {"userEnteredFormat": {"backgroundColor": {"red": 1.0, "green": 0.96, "blue": 0.8}}},
+                        "fields": "userEnteredFormat.backgroundColor"}},
+        {"repeatCell": {"range": {"sheetId": gid, "startRowIndex": 1, "startColumnIndex": 3, "endColumnIndex": 4},
+                        "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}},
+                        "fields": "userEnteredFormat.numberFormat"}},
+        {"setDataValidation": {"range": {"sheetId": gid, "startRowIndex": 1, "endRowIndex": max(n, 2),
+                                         "startColumnIndex": 8, "endColumnIndex": 9},
+                               "rule": {"condition": {"type": "ONE_OF_LIST",
+                                                      "values": [{"userEnteredValue": c} for c in CATEGORY_CHOICES]},
+                                        "showCustomUi": True, "strict": False}}},
+        {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 9},
+                                       "properties": {"pixelSize": 150}, "fields": "pixelSize"}},
+        {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 4, "endIndex": 5},
+                                       "properties": {"pixelSize": 300}, "fields": "pixelSize"}},
+        {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 6, "endIndex": 8},
+                                       "properties": {"pixelSize": 320}, "fields": "pixelSize"}},
+        {"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 9, "endIndex": 10},
+                                       "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}},
+    ]}).execute()
+    print(f"  Tab {tab}: {len(items)} khoản ({sum(1 for r in items if row_key(r) in filled)} đã điền)")
+    return tab, gid
+
+
 def write_pending_tab(sheets, sheet_id, year, month, ambiguous_rows, tg_msg_id=None, need_momo=False):
     """Write tab `Pending YYYY-MM` with ambiguous transactions."""
     tab = f"Pending {year}-{month:02d}"
@@ -1279,8 +1381,12 @@ def main():
 
     # Fetch + upload current month
     momo_spend = load_momo_spend(y, m, args.momo)
+    # Những gì Hùng đã điền ở tab "Chưa rõ YYYY-MM" thắng mọi override khác
+    filled = read_unknown_tab(sheets, sheet_id, y, m)
+    overrides.update(filled)
     rows = fetch_month(gmail, y, m, overrides, momo_spend)
     upload_month_tab(sheets, sheet_id, rows, y, m)
+    unknown_tab, unknown_gid = write_unknown_tab(sheets, sheet_id, y, m, rows, filled)
     _, total, cat_rows, src = write_summary_tab(sheets, sheet_id, y, m, rows)
 
     # Quarterly logic
@@ -1317,7 +1423,8 @@ def main():
             lines = [f"💸 <b>Chi tiêu {m:02d}/{y}: {total:,} VND</b>",
                      f"📊 <a href='{sheet_url}'>Sheet</a>", ""]
             if ambiguous:
-                lines += [f"⏳ <b>{len(ambiguous)} khoản chưa rõ</b> (≥{AMBIGUOUS_MIN_VND:,}):", ""]
+                lines += [f"⏳ <b>{len(ambiguous)} khoản chưa rõ</b> (≥{AMBIGUOUS_MIN_VND:,}) — điền ở tab "
+                          f"<a href='{sheet_url}#gid={unknown_gid}'>{unknown_tab}</a> hoặc reply tin này:", ""]
                 for i, r in enumerate(ambiguous, 1):
                     lines.append(f"<b>{i}.</b> {r['date']} — <b>{r['amount_vnd']:,}</b> VND")
                     lines.append(f"   <code>{(r['merchant'] or '')[:50]}</code>")

@@ -708,7 +708,7 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     vals.append(["", "", "", "", "", ""])
     # BY CATEGORY (with detail groups)
     by_cat_header_row = len(vals)
-    vals.append(["BY CATEGORY (click ▶ bên trái để xem top 10 GD)", "Số GD", "Total VND", "%", "vs T-1", "%Δ"])
+    vals.append(["BY CATEGORY (click ▶ bên trái để xem tất cả GD)", "Số GD", "Total VND", "%", "vs T-1", "%Δ"])
     cat_group_ranges = []  # list of (start_row, end_row) 0-indexed for grouping
     for c, n, t in cat_rows:
         prev_t = prev_cats.get(c)
@@ -718,12 +718,16 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
         pct = t / total if total else 0
         cat_row_idx = len(vals)
         vals.append([c, n, t, pct, d_str, pd_str])
-        # Top 10 GD trong category này
-        top10 = sorted(cat[c]["rows"], key=lambda r: -r["amount_vnd"])[:10]
+        # Tất cả GD trong category này, lớn → nhỏ
+        detail = sorted(cat[c]["rows"], key=lambda r: -r["amount_vnd"])
         group_start = len(vals)
-        for r in top10:
+        for r in detail:
             merchant = (r["merchant"] or "")[:60]
-            vals.append(["   " + r["date"], r["time"], r["amount_vnd"], merchant, r["source"], ""])
+            tm = r["time"]
+            if isinstance(tm, (int, float)) or re.fullmatch(r"0?\.\d+", str(tm or "")):
+                mins = round(float(tm) * 1440)  # serial time fraction → HH:MM
+                tm = f"{mins // 60:02d}:{mins % 60:02d}"
+            vals.append(["   " + r["date"], tm, r["amount_vnd"], merchant, r["source"], ""])
         group_end = len(vals)  # exclusive
         if group_end > group_start:
             cat_group_ranges.append((group_start, group_end))
@@ -884,10 +888,10 @@ def write_summary_tab(sheets, sheet_id, year, month, rows):
     cat_first = by_cat_header_row + 1
     cat_last = cat_first
     if cat_rows:
-        # rough: last cat row + 10 detail rows
+        # last cat row + all detail rows
         # Calculate: by_cat_header_row + 1 + sum(cat + detail) for all cats
         n_cats = len(cat_rows)
-        n_details = sum(min(10, len(cat[c]["rows"])) for c, _, _ in cat_rows)
+        n_details = sum(len(cat[c]["rows"]) for c, _, _ in cat_rows)
         cat_last = cat_first + n_cats + n_details
         requests.append({"repeatCell": {
             "range": {"sheetId": gid, "startRowIndex": cat_first, "endRowIndex": cat_last, "startColumnIndex": 3, "endColumnIndex": 4},

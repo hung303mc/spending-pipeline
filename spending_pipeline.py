@@ -621,6 +621,13 @@ def read_prev_summary_categories(sheets, sheet_id, year, month):
         if cell0.startswith("BY CATEGORY"):
             in_cat = True
             continue
+        # Detail rows under each category are indented ("   YYYY-MM-DD") — skip them.
+        raw0 = str(row[0]) if row else ""
+        if in_cat and (raw0.startswith(" ") or re.match(r"\d{4}-\d{2}-\d{2}$", cell0)):
+            continue
+        if in_cat and cell0.startswith("📊"):
+            in_cat = False
+            continue
         if in_cat and len(row) >= 3 and cell0 and cell0 != "Category":
             try:
                 result[cell0] = _to_int(row[2])
